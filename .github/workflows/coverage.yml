@@ -1,0 +1,61 @@
+# Rust line coverage with cargo-llvm-cov. Called by ci.yml (pull requests)
+# and docs.yml (the report and the badge are published on the docs site).
+name: coverage
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    # The redis-gated tests count toward the numbers, so the service is here
+    # (same shape as the redis-live job in ci.yml).
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping || valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      # rust-embed compiles ui/dist into the binary and ui/dist is gitignored,
+      # so the UI must be built before any cargo command (same trap as in ci.yml).
+      - name: Build the embedded UI
+        run: npm ci && npm run build
+        working-directory: ui
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        run: bash dev/coverage.sh coverage-out
+        env:
+          FEATHERBIT_TEST_REDIS_URL: redis://127.0.0.1:6379
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage-out

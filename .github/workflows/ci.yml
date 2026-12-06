@@ -86,6 +86,12 @@ jobs:
         env:
           FEATHERBIT_TEST_REDIS_URL: redis://127.0.0.1:6379
 
+  # Coverage report + badge; the reusable workflow is shared with docs.yml,
+  # which publishes both on the docs site. Runs on PRs so the script itself
+  # is exercised and the numbers land in the run summary.
+  coverage:
+    uses: ./.github/workflows/coverage.yml
+
   # Real ACME issuance against Pebble (Let's Encrypt's test CA). Host networking
   # lets Pebble's validator reach the test's listener on 127.0.0.1:18443; the
   # test self-skips everywhere FEATHERBIT_TEST_PEBBLE_URL is unset.
