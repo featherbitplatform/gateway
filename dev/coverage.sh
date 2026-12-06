@@ -29,15 +29,45 @@ badge_color() {
 }
 
 # Rounds the percent to one decimal, maps it to a colour and writes the
-# shields.io endpoint badge JSON. Prints the rounded percent on stdout.
+# shields.io endpoint badge JSON. Prints the rounded percent on stdout, or
+# `unknown` when the percent is not a plain number (empty or odd report:
+# jq yields `null`, a text summary may yield `Unknown`), in which case the
+# badge reads unknown/lightgrey.
 write_badge() { # write_badge <percent> <out-dir> <label>
   local percent="$1" out_dir="$2" label="$3" rounded color
+  mkdir -p "$out_dir"
+  if ! is_percent "$percent"; then
+    printf '{"schemaVersion":1,"label":"%s","message":"unknown","color":"lightgrey"}\n' \
+      "$label" >"$out_dir/badge.json"
+    printf '%s\n' "unknown"
+    return 0
+  fi
   rounded="$(round1 "$percent")"
   color="$(badge_color "$rounded")"
-  mkdir -p "$out_dir"
   printf '{"schemaVersion":1,"label":"%s","message":"%s%%","color":"%s"}\n' \
     "$label" "$rounded" "$color" >"$out_dir/badge.json"
   printf '%s\n' "$rounded"
+}
+
+# True when the argument is a plain percent number (digits with an optional
+# decimal part) rather than `null`, `Unknown` or anything else awk would
+# compare as a string.
+is_percent() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
+
+# Metric for the step summary: one decimal when the percent is a plain
+# number, `unknown` otherwise (never calls round1 on a non-number).
+summary_metric() {
+  if is_percent "$1"; then round1 "$1"; else printf '%s\n' "unknown"; fi
+}
+
+# One summary bullet: "- <name>: <P>%" or "- <name>: unknown".
+summary_line() { # summary_line <name> <percent>
+  local metric; metric="$(summary_metric "$2")"
+  if [ "$metric" = "unknown" ]; then
+    printf -- '- %s: unknown\n' "$1"
+  else
+    printf -- '- %s: %s%%\n' "$1" "$metric"
+  fi
 }
 
 # Relative out-dirs resolve against the caller's directory (the cwd, not the
@@ -69,6 +99,10 @@ if [ "${1:-}" = "--ui" ]; then
     exit 2
   fi
 
+  # A stale ui/coverage/ (from an earlier run) must never be read: the run
+  # below fails loudly on a bad config, but a previous summary would silently
+  # pass jq.
+  rm -rf ui/coverage
   npm --prefix ui run coverage
 
   summary="$(cat ui/coverage/coverage-summary.json)"
@@ -79,22 +113,28 @@ if [ "${1:-}" = "--ui" ]; then
 
   # The HTML report (everything except the machine-readable summary) goes
   # under <out-dir>/ui/, so <out-dir>/ui/index.html is the report's first
-  # page; the Rust report stays in <out-dir>/html/.
+  # page; the Rust report stays in <out-dir>/html/. The folder is rebuilt
+  # from scratch so no stale file survives in a reused out-dir.
+  rm -rf "$OUT_DIR/ui"
   mkdir -p "$OUT_DIR/ui"
   cp -R ui/coverage/. "$OUT_DIR/ui/"
   rm -f "$OUT_DIR/ui/coverage-summary.json"
 
   rounded="$(write_badge "$lines" "$OUT_DIR/ui" "ui coverage")"
-  echo "ui line coverage: ${rounded}%"
+  if [ "$rounded" = "unknown" ]; then
+    echo "ui line coverage: unknown"
+  else
+    echo "ui line coverage: ${rounded}%"
+  fi
 
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
       echo "## UI coverage (vitest v8)"
       echo
-      echo "- lines: ${rounded}%"
-      echo "- functions: $(round1 "$functions")%"
-      echo "- branches: $(round1 "$branches")%"
-      echo "- statements: $(round1 "$statements")%"
+      summary_line lines "$lines"
+      summary_line functions "$functions"
+      summary_line branches "$branches"
+      summary_line statements "$statements"
     } >>"$GITHUB_STEP_SUMMARY"
   fi
   exit 0
@@ -136,14 +176,18 @@ functions="$(jq -r '.data[0].totals.functions.percent' <<<"$report")"
 regions="$(jq -r '.data[0].totals.regions.percent' <<<"$report")"
 
 rounded="$(write_badge "$lines" "$OUT_DIR" "rust coverage")"
-echo "line coverage: ${rounded}%"
+if [ "$rounded" = "unknown" ]; then
+  echo "line coverage: unknown"
+else
+  echo "line coverage: ${rounded}%"
+fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "## Rust coverage (cargo-llvm-cov)"
     echo
-    echo "- lines: ${rounded}%"
-    echo "- functions: $(round1 "$functions")%"
-    echo "- regions: $(round1 "$regions")%"
+    summary_line lines "$lines"
+    summary_line functions "$functions"
+    summary_line regions "$regions"
   } >>"$GITHUB_STEP_SUMMARY"
 fi

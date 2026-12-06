@@ -56,11 +56,16 @@ jobs:
 
       # The UI job already ran `npm ci`; vitest coverage lands in
       # coverage-out/ui/ (the Rust report stays in coverage-out/html/).
+      # Both this step and the upload run even when the other fails, so a
+      # partial result is never lost; the upload tolerates an empty folder.
       - name: Measure UI coverage
+        if: ${{ !cancelled() }}
         run: bash dev/coverage.sh --ui coverage-out
 
       - name: Upload coverage report
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: coverage
           path: coverage-out
+          if-no-files-found: ignore
