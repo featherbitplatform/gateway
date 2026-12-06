@@ -74,7 +74,7 @@ mime_guess = { version = "2", optional = true }
 # MCP server (the `mcp` feature). Pure Rust, no TLS of its own — the ring-only
 # rule is unaffected. `server` + `macros` are rmcp's defaults; the transport is
 # the tower service mounted on the admin router.
-rmcp = { version = "3.1", optional = true, default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+rmcp = { version = "3.12", optional = true, default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 # JSON Schema for MCP tool inputs (same major as rmcp's re-export, so one copy).
 schemars = "1"
 # Constant-time token comparison for MCP bearer auth (already in the tree via rustls).
@@ -139,7 +139,7 @@ tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 # MCP client for in-process server tests (plain http, no TLS feature needed).
-rmcp = { version = "3.1", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 
 # Shipping profile, used by the Dockerfile only: release + fat LTO and a
 # single codegen unit (+10-20% on small-payload single-core work, ~25%
