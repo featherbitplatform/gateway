@@ -79,16 +79,38 @@ resolve_out_dir() { # resolve_out_dir <out-dir>
   esac
 }
 
+# The usage lines, shared by the count checks and require_out_dir.
+USAGE_BADGE="bash dev/coverage.sh --badge <percent> <out-dir> [label]"
+USAGE_UI="bash dev/coverage.sh --ui <out-dir>"
+USAGE_RUST="bash dev/coverage.sh <out-dir>"
+
+# Rejects an empty out-dir argument: "" would resolve to "$PWD/", and the
+# later `rm -rf "$OUT_DIR/ui"` would then delete the repo's own ui/ tree.
+require_out_dir() { # require_out_dir <out-dir> <usage>
+  [ -n "$1" ] || { printf 'usage: %s\n' "$2" >&2; exit 2; }
+}
+
 if [ "${1:-}" = "--badge" ]; then
   { [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; } \
-    || { echo "usage: bash dev/coverage.sh --badge <percent> <out-dir> [label]" >&2; exit 2; }
+    || { echo "usage: $USAGE_BADGE" >&2; exit 2; }
+  require_out_dir "$3" "$USAGE_BADGE"
   write_badge "$2" "$3" "${4:-coverage}" >/dev/null
   exit 0
 fi
 
 if [ "${1:-}" = "--ui" ]; then
-  [ "$#" -eq 2 ] || { echo "usage: bash dev/coverage.sh --ui <out-dir>" >&2; exit 2; }
+  [ "$#" -eq 2 ] || { echo "usage: $USAGE_UI" >&2; exit 2; }
+  require_out_dir "$2" "$USAGE_UI"
   OUT_DIR="$(resolve_out_dir "$2")"
+  # Second guard: an out-dir that IS the repository root would have the
+  # source tree as its ui/ subfolder, and the rebuild below would delete it.
+  # Compared physically, so `.`, `./` and the root's absolute path are caught.
+  out_phys="$(cd "$OUT_DIR" 2>/dev/null && pwd -P)" || out_phys="$OUT_DIR"
+  repo_phys="$(cd "$REPO_ROOT" && pwd -P)"
+  if [ "$out_phys" = "$repo_phys" ]; then
+    echo "refusing to write the UI report into the repository root: its ui/ subfolder is the source tree" >&2
+    exit 2
+  fi
   cd "$REPO_ROOT"
   if [ ! -d ui/node_modules ]; then
     echo "ui/node_modules is missing: install the UI dependencies first (cd ui && npm ci)" >&2
@@ -140,7 +162,8 @@ if [ "${1:-}" = "--ui" ]; then
   exit 0
 fi
 
-[ "$#" -eq 1 ] || { echo "usage: bash dev/coverage.sh <out-dir>" >&2; exit 2; }
+[ "$#" -eq 1 ] || { echo "usage: $USAGE_RUST" >&2; exit 2; }
+require_out_dir "$1" "$USAGE_RUST"
 OUT_DIR="$1"
 case "$OUT_DIR" in
   /*) ;;
