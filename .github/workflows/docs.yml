@@ -15,7 +15,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs before build so the coverage artifact can be embedded in the site.
+  # The caller's top-level permissions include pages/id-token, which this job
+  # does not need, so it pins its own.
+  coverage:
+    uses: ./.github/workflows/coverage.yml
+    permissions:
+      contents: read
+
   build:
+    needs: coverage
+    # A coverage failure must not stop the docs site from deploying.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +86,31 @@ jobs:
             --source-name featherbit-website --source-version "$version" \
             -o cyclonedx-json=website/static/sbom/featherbit-website.cdx.json
 
+      # The coverage report and the badge the README badge reads, served from
+      # the site (website/static/coverage is gitignored).
+      - name: Download coverage report
+        # Pinned to the exact version (same as docker.yml): the vulnerability
+        # scan reads the floating v4 tag as 4.0.0, which is in the vulnerable
+        # range (GHSA-cxww-7g56-2vh6, fixed in 4.1.3).
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: coverage
+          path: website/static/coverage
+        continue-on-error: true
+
+      - name: Fallback coverage badge
+        run: |
+          if [ ! -f website/static/coverage/badge.json ]; then
+            mkdir -p website/static/coverage
+            printf '{"schemaVersion":1,"label":"rust coverage","message":"unknown","color":"lightgrey"}' \
+              > website/static/coverage/badge.json
+          fi
+          if [ ! -f website/static/coverage/ui/badge.json ]; then
+            mkdir -p website/static/coverage/ui
+            printf '{"schemaVersion":1,"label":"ui coverage","message":"unknown","color":"lightgrey"}' \
+              > website/static/coverage/ui/badge.json
+          fi
+
       - name: Build site
         working-directory: website
         run: |
@@ -88,6 +124,9 @@ jobs:
 
   deploy:
     needs: build
+    # coverage is an ancestor of deploy; without this a failed coverage job
+    # would skip the deploy under the default condition.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages

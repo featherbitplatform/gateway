@@ -6,6 +6,7 @@
 # Node
 node_modules/
 ui/dist/
+ui/coverage/
 
 # Rust
 target/
@@ -33,6 +34,7 @@ e2e/playwright-report/
 website/.docusaurus/
 website/static/api/
 website/static/sbom/
+website/static/coverage/
 
 # Live PostgreSQL data directory created by tests/docker-compose.yml (Keycloak)
 tests/pg-data-keycloak/
