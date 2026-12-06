@@ -154,6 +154,9 @@ struct Interactive {
     /// `access_token_expires_leeway` (default 0): refresh this many seconds
     /// before the access token actually expires.
     access_token_expires_leeway: u64,
+    /// `use_pkce` (default `true`): send an S256 `code_challenge` and the
+    /// matching `code_verifier`. Turn off only for an IdP that rejects PKCE.
+    use_pkce: bool,
     logout_path: Option<String>,
     post_logout_redirect_uri: String,
     authz_endpoint_resolved: Mutex<Option<String>>,
@@ -173,6 +176,15 @@ impl Interactive {
         }
     }
 }
+
+/// Request headers an upstream may trust as identity set by this node; any
+/// client-supplied copy is removed before authentication (APISIX parity).
+const CLIENT_IDENTITY_HEADERS: &[&str] = &[
+    "x-userinfo",
+    "x-access-token",
+    "x-id-token",
+    "x-refresh-token",
+];
 
 /// Largest sealed session cookie value this node will hand a browser.
 /// Browsers drop cookies over 4 KB (name, value and attributes together),
@@ -340,8 +352,13 @@ pub struct OpenidConnectPlugin {
     /// Lazily-resolved JWKS URI (from discovery), cached for the process.
     jwks_uri_resolved: Mutex<Option<String>>,
     jwks_cache: Mutex<Option<CachedJwks>>,
+    /// Lazily-resolved `issuer` from the discovery document, used for the
+    /// `iss` check when `valid_issuers` is not configured.
+    discovery_issuer_resolved: Mutex<Option<String>>,
     /// Interactive login flow; `None` in bearer-only mode.
     interactive: Option<Interactive>,
+    /// Scopes the bearer token must carry (all of them); empty = no check.
+    required_scopes: Vec<String>,
 }
 
 impl OpenidConnectPlugin {
@@ -361,7 +378,9 @@ impl OpenidConnectPlugin {
     /// - `token_signing_alg_values_expected` (string or array): permitted
     ///   signature algorithms (e.g. `RS256`, `ES256`). Defaults to
     ///   `RS256, RS384, RS512, ES256, ES384`.
-    /// - `claim_validator.issuer.valid_issuers` (array): accepted `iss` values.
+    /// - `claim_validator.issuer.valid_issuers` (array): accepted `iss` values;
+    ///   when unset, the discovery document's `issuer` (if `discovery` is set).
+    /// - `use_pkce` (bool, default `true`): interactive mode, send PKCE S256.
     /// - `claim_validator.audience.{claim,required,match_with_client_id}`:
     ///   audience validation (claim defaults to `aud`).
     /// - `set_userinfo_header` (bool, default `true`): base64-encode the claims
@@ -370,10 +389,14 @@ impl OpenidConnectPlugin {
     ///   `access_token_in_authorization_header` (bool, default `false`):
     ///   forward the validated access token as `X-Access-Token` (or leave it in
     ///   `Authorization`).
+    /// - `required_scopes` (array of strings, or one space-delimited string):
+    ///   scopes the bearer token must all carry, read from its `scope` claim
+    ///   (falling back to `scp`). A token missing any is refused with `403`
+    ///   `insufficient_scope` on `denied`. Bearer mode only.
     /// - `ssl_verify` (bool, default `true`), `timeout` (integer seconds,
     ///   default `3`).
     ///
-    /// Rejected at load: `bearer_only: false`, and configs with neither a JWKS
+    /// Rejected at load: `required_scopes` with `bearer_only: false`, and configs with neither a JWKS
     /// source (`discovery`/`jwks_uri`) nor an `introspection_endpoint`.
     ///
     /// ```yaml
@@ -445,6 +468,15 @@ impl OpenidConnectPlugin {
             Some(build_interactive(config, &discovery, resources)?)
         };
 
+        let required_scopes = read_required_scopes(config)?;
+        if interactive.is_some() && !required_scopes.is_empty() {
+            return Err(
+                "openid-connect: 'required_scopes' applies to bearer tokens only; \
+                        it cannot be used with bearer_only: false"
+                    .to_string(),
+            );
+        }
+
         let allowed_algs = parse_allowed_algs(config.get("token_signing_alg_values_expected"))?;
 
         let valid_issuers = read_valid_issuers(config);
@@ -503,7 +535,9 @@ impl OpenidConnectPlugin {
             resources: resources.clone(),
             jwks_uri_resolved: Mutex::new(None),
             jwks_cache: Mutex::new(None),
+            discovery_issuer_resolved: Mutex::new(None),
             interactive,
+            required_scopes,
         })
     }
 
@@ -626,7 +660,9 @@ impl OpenidConnectPlugin {
         // `algs_for_key`.
         let algs = algs_for_key(&self.allowed_algs, &jwk.kty).map_err(TokenError::Infra)?;
         let claims = decode_and_validate(token, &key, &algs).map_err(TokenError::Denied)?;
-        self.validate_claims(&claims).map_err(TokenError::Denied)?;
+        let issuers = self.effective_issuers().await?;
+        self.validate_claims(&claims, &issuers)
+            .map_err(TokenError::Denied)?;
         Ok(claims)
     }
 
@@ -676,18 +712,49 @@ impl OpenidConnectPlugin {
             )));
         }
         let claims = parse_introspection(&resp.body)?;
-        self.validate_claims(&claims).map_err(TokenError::Denied)?;
+        let issuers = self.effective_issuers().await?;
+        self.validate_claims(&claims, &issuers)
+            .map_err(TokenError::Denied)?;
         Ok(claims)
     }
 
-    /// Applies the configured issuer and audience claim checks.
-    fn validate_claims(&self, claims: &HashMap<String, serde_json::Value>) -> Result<(), String> {
+    /// Issuers the `iss` claim must match: `claim_validator.issuer.valid_issuers`
+    /// when set, otherwise the discovery document's `issuer` (APISIX parity),
+    /// otherwise none (no discovery configured: nothing to compare against).
+    ///
+    /// Unlike APISIX, which skips the check when discovery cannot be read, a
+    /// discovery failure here is a provider error ([`TokenError::Infra`]): a
+    /// flaky IdP must not silently switch the issuer check off.
+    async fn effective_issuers(&self) -> Result<Vec<String>, TokenError> {
+        if !self.valid_issuers.is_empty() || self.discovery.is_none() {
+            return Ok(self.valid_issuers.clone());
+        }
+        let issuer = self
+            .discovery_field("issuer", &self.discovery_issuer_resolved)
+            .await
+            .map_err(TokenError::Infra)?;
+        Ok(vec![issuer])
+    }
+
+    /// Applies the issuer check (against `issuers`, see
+    /// [`Self::effective_issuers`]; empty = not checked) and the configured
+    /// audience checks.
+    fn validate_claims(
+        &self,
+        claims: &HashMap<String, serde_json::Value>,
+        issuers: &[String],
+    ) -> Result<(), String> {
         // Issuer
-        if !self.valid_issuers.is_empty() {
+        if !issuers.is_empty() {
             let iss = claims.get("iss").and_then(|v| v.as_str());
             match iss {
-                Some(iss) if self.valid_issuers.iter().any(|v| v == iss) => {}
-                _ => return Err("issuer not in valid_issuers".to_string()),
+                Some(iss) if issuers.iter().any(|v| v == iss) => {}
+                _ => {
+                    return Err(format!(
+                        "issuer not accepted (expected one of: {})",
+                        issuers.join(", ")
+                    ))
+                }
             }
         }
 
@@ -758,6 +825,34 @@ impl OpenidConnectPlugin {
         ctx.response.headers.insert(
             "www-authenticate".to_string(),
             vec!["Bearer error=\"invalid_token\"".to_string()],
+        );
+        Ok(PluginOutput::on_port(ctx, "denied"))
+    }
+
+    /// Builds a 403 rejection for a valid token that lacks one or more
+    /// `required_scopes` (RFC 6750 §3.1 `insufficient_scope`), exiting on the
+    /// `denied` port. The challenge names every required scope, so a client
+    /// knows what to request when it fetches a new token.
+    fn reject_insufficient_scope(&self, ctx: Context, missing: &[&str]) -> PluginResult {
+        let mut ctx = ctx;
+        ctx.response.status_code = 403;
+        ctx.response.body = Bytes::from(
+            serde_json::json!({
+                "error": "forbidden",
+                "message": format!("token is missing required scope(s): {}", missing.join(" ")),
+            })
+            .to_string(),
+        );
+        ctx.response.headers.insert(
+            "content-type".to_string(),
+            vec!["application/json".to_string()],
+        );
+        ctx.response.headers.insert(
+            "www-authenticate".to_string(),
+            vec![format!(
+                "Bearer error=\"insufficient_scope\", scope=\"{}\"",
+                self.required_scopes.join(" ")
+            )],
         );
         Ok(PluginOutput::on_port(ctx, "denied"))
     }
@@ -1207,8 +1302,13 @@ impl OpenidConnectPlugin {
 
         let state = random_token();
         let nonce = random_token();
-        let verifier = random_token();
-        let challenge = pkce_challenge(&verifier);
+        // Without PKCE the verifier stays empty in the flow cookie and is never
+        // sent to the token endpoint.
+        let verifier = if flow.use_pkce {
+            random_token()
+        } else {
+            String::new()
+        };
         let original_uri = request_uri(&ctx);
 
         let flow_state = FlowState {
@@ -1238,17 +1338,21 @@ impl OpenidConnectPlugin {
             },
         );
 
-        let url = format!(
-            "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}\
-             &code_challenge={}&code_challenge_method=S256",
+        let mut url = format!(
+            "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}",
             authz,
             form_encode(self.client_id.as_deref().unwrap_or("")),
             form_encode(&flow.redirect_uri),
             form_encode(&flow.scope),
             form_encode(&state),
             form_encode(&nonce),
-            form_encode(&challenge),
         );
+        if flow.use_pkce {
+            url.push_str(&format!(
+                "&code_challenge={}&code_challenge_method=S256",
+                form_encode(&pkce_challenge(&flow_state.verifier)),
+            ));
+        }
         redirect(ctx, &url, vec![set_flow])
     }
 
@@ -1281,7 +1385,7 @@ impl OpenidConnectPlugin {
             .exchange_code(
                 &token_endpoint,
                 &code,
-                &flow_state.verifier,
+                flow.use_pkce.then_some(flow_state.verifier.as_str()),
                 &flow.redirect_uri,
             )
             .await
@@ -1384,19 +1488,13 @@ impl OpenidConnectPlugin {
         &self,
         token_endpoint: &str,
         code: &str,
-        verifier: &str,
+        verifier: Option<&str>,
         redirect_uri: &str,
     ) -> Result<serde_json::Value, String> {
         let client_id = self.client_id.as_deref().unwrap_or("");
         let client_secret = self.client_secret.as_deref().unwrap_or("");
         let basic = BASE64_STANDARD.encode(format!("{}:{}", client_id, client_secret));
-        let body = format!(
-            "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}&client_id={}",
-            form_encode(code),
-            form_encode(redirect_uri),
-            form_encode(verifier),
-            form_encode(client_id),
-        );
+        let body = code_exchange_body(code, redirect_uri, verifier, client_id);
         let req = OutboundRequest {
             method: http::Method::POST,
             url: token_endpoint.to_string(),
@@ -1536,6 +1634,12 @@ fn build_interactive(
         .get("renew_access_token_on_expiry")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let use_pkce = match config.get("use_pkce") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or("openid-connect: 'use_pkce' must be a boolean")?,
+    };
 
     Ok(Interactive {
         sealer: CookieSealer::new(&secret),
@@ -1553,6 +1657,7 @@ fn build_interactive(
         renew_on_expiry,
         access_token_expires_in,
         access_token_expires_leeway,
+        use_pkce,
         logout_path: string_opt(config, "logout_path"),
         post_logout_redirect_uri: string_opt(config, "post_logout_redirect_uri")
             .unwrap_or_else(|| "/".to_string()),
@@ -1651,6 +1756,26 @@ fn random_token() -> String {
         .fill(&mut bytes)
         .expect("system RNG must produce random bytes");
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Form body for the authorization-code exchange; `code_verifier` is sent
+/// only when PKCE is on.
+fn code_exchange_body(
+    code: &str,
+    redirect_uri: &str,
+    verifier: Option<&str>,
+    client_id: &str,
+) -> String {
+    let mut body = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}",
+        form_encode(code),
+        form_encode(redirect_uri),
+    );
+    if let Some(v) = verifier {
+        body.push_str(&format!("&code_verifier={}", form_encode(v)));
+    }
+    body.push_str(&format!("&client_id={}", form_encode(client_id)));
+    body
 }
 
 /// PKCE S256 challenge: base64url(SHA-256(verifier)).
@@ -1911,6 +2036,54 @@ fn parse_introspection(body: &[u8]) -> Result<HashMap<String, serde_json::Value>
     Ok(map)
 }
 
+/// Reads `required_scopes`: an array of non-empty strings, or a single
+/// space-delimited string. Absent or `null` means no scope check.
+fn read_required_scopes(
+    config: &HashMap<String, serde_json::Value>,
+) -> Result<Vec<String>, String> {
+    let err = || {
+        "openid-connect: 'required_scopes' must be an array of non-empty strings \
+         or a space-delimited string"
+            .to_string()
+    };
+    match config.get("required_scopes") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(s)) => Ok(s.split_whitespace().map(String::from).collect()),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|v| match v.as_str().map(str::trim) {
+                Some(s) if !s.is_empty() => Ok(s.to_string()),
+                _ => Err(err()),
+            })
+            .collect(),
+        Some(_) => Err(err()),
+    }
+}
+
+/// Returns the entries of `required` the token does not carry, in config
+/// order. Granted scopes come from the `scope` claim (RFC 7662 / RFC 9068:
+/// a space-delimited string; some providers emit an array), falling back to
+/// `scp` (Azure AD string, Okta array) only when `scope` is absent. Matching
+/// is exact and case-sensitive (RFC 6749 §3.3).
+fn missing_scopes<'a>(
+    claims: &HashMap<String, serde_json::Value>,
+    required: &'a [String],
+) -> Vec<&'a str> {
+    if required.is_empty() {
+        return Vec::new();
+    }
+    let granted: Vec<&str> = match claims.get("scope").or_else(|| claims.get("scp")) {
+        Some(serde_json::Value::String(s)) => s.split_whitespace().collect(),
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    required
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !granted.contains(r))
+        .collect()
+}
+
 /// True when `aud` equals `client_id` (string aud) or contains it (array aud).
 fn audience_contains(aud: &serde_json::Value, client_id: &str) -> bool {
     match aud {
@@ -1953,8 +2126,14 @@ impl Plugin for OpenidConnectPlugin {
     }
 
     async fn execute(&self, mut ctx: Context) -> PluginResult {
-        // Strip any client-supplied userinfo header before authentication.
-        ctx.request.headers.remove("x-userinfo");
+        // Strip every client-supplied identity header before authentication,
+        // in both modes and whatever the outcome: these names are what this
+        // node forwards to the upstream, so a spoofed one must never survive
+        // a config that does not overwrite it (e.g. `set_access_token_header:
+        // false`, or the token forwarded in `Authorization` instead).
+        for h in CLIENT_IDENTITY_HEADERS {
+            ctx.request.headers.remove(*h);
+        }
 
         // Interactive login (bearer_only: false) runs the cookie-session flow.
         if self.interactive.is_some() {
@@ -1987,6 +2166,10 @@ impl Plugin for OpenidConnectPlugin {
 
         match result {
             Ok(claims) => {
+                let missing = missing_scopes(&claims, &self.required_scopes);
+                if !missing.is_empty() {
+                    return self.reject_insufficient_scope(ctx, &missing);
+                }
                 self.attach(&mut ctx, claims, &token);
                 Ok(PluginOutput::success(ctx))
             }
@@ -2424,7 +2607,7 @@ CQTyrvDSz5J6MQhLtbNHnQ==\n\
             "iss": "https://idp/", "aud": ["my-api", "other"], "sub": "u"
         }))
         .unwrap();
-        assert!(plugin.validate_claims(&good).is_ok());
+        assert!(plugin.validate_claims(&good, &plugin.valid_issuers).is_ok());
 
         // Wrong issuer.
         let bad_iss: HashMap<String, serde_json::Value> =
@@ -2432,7 +2615,9 @@ CQTyrvDSz5J6MQhLtbNHnQ==\n\
                 "iss": "https://evil/", "aud": "my-api"
             }))
             .unwrap();
-        assert!(plugin.validate_claims(&bad_iss).is_err());
+        assert!(plugin
+            .validate_claims(&bad_iss, &plugin.valid_issuers)
+            .is_err());
 
         // Audience does not include client_id.
         let bad_aud: HashMap<String, serde_json::Value> =
@@ -2440,7 +2625,9 @@ CQTyrvDSz5J6MQhLtbNHnQ==\n\
                 "iss": "https://idp/", "aud": "someone-else"
             }))
             .unwrap();
-        assert!(plugin.validate_claims(&bad_aud).is_err());
+        assert!(plugin
+            .validate_claims(&bad_aud, &plugin.valid_issuers)
+            .is_err());
 
         // Missing required audience.
         let no_aud: HashMap<String, serde_json::Value> =
@@ -2448,7 +2635,9 @@ CQTyrvDSz5J6MQhLtbNHnQ==\n\
                 "iss": "https://idp/"
             }))
             .unwrap();
-        assert!(plugin.validate_claims(&no_aud).is_err());
+        assert!(plugin
+            .validate_claims(&no_aud, &plugin.valid_issuers)
+            .is_err());
     }
 
     #[test]
@@ -2581,6 +2770,173 @@ CQTyrvDSz5J6MQhLtbNHnQ==\n\
             .await
             .unwrap_err();
         assert_provider_error(&err, "OIDC_PROVIDER_ERROR");
+    }
+
+    // ---- required_scopes ---------------------------------------------------
+
+    fn introspection_cfg(
+        port: u16,
+        extra: &[(&str, serde_json::Value)],
+    ) -> HashMap<String, serde_json::Value> {
+        let mut c = cfg(&[
+            (
+                "introspection_endpoint",
+                serde_json::json!(format!("http://127.0.0.1:{port}/introspect")),
+            ),
+            ("client_id", serde_json::json!("id")),
+            ("client_secret", serde_json::json!("secret")),
+            ("ssl_verify", serde_json::json!(false)),
+        ]);
+        for (k, v) in extra {
+            c.insert(k.to_string(), v.clone());
+        }
+        c
+    }
+
+    #[test]
+    fn test_required_scopes_parsing() {
+        let base = || cfg(&[("jwks_uri", serde_json::json!("https://idp/jwks"))]);
+        let r = PluginResources::empty();
+
+        let p = OpenidConnectPlugin::from_config(&base(), &r).unwrap();
+        assert!(p.required_scopes.is_empty());
+
+        let mut c = base();
+        c.insert(
+            "required_scopes".into(),
+            serde_json::json!(["read", "write"]),
+        );
+        let p = OpenidConnectPlugin::from_config(&c, &r).unwrap();
+        assert_eq!(p.required_scopes, vec!["read", "write"]);
+
+        // A space-delimited string is accepted too (the RFC 6749 wire form).
+        c.insert("required_scopes".into(), serde_json::json!(" read  write "));
+        let p = OpenidConnectPlugin::from_config(&c, &r).unwrap();
+        assert_eq!(p.required_scopes, vec!["read", "write"]);
+
+        // Non-string entries and other types are a config error, not ignored.
+        c.insert("required_scopes".into(), serde_json::json!(["read", 1]));
+        assert!(OpenidConnectPlugin::from_config(&c, &r).is_err());
+        c.insert("required_scopes".into(), serde_json::json!({"a": 1}));
+        assert!(OpenidConnectPlugin::from_config(&c, &r).is_err());
+        c.insert("required_scopes".into(), serde_json::json!(["read", ""]));
+        assert!(OpenidConnectPlugin::from_config(&c, &r).is_err());
+    }
+
+    /// Interactive mode validates an id_token, which carries no scopes; a
+    /// security setting that would silently do nothing is rejected at load.
+    #[test]
+    fn test_required_scopes_rejected_in_interactive_mode() {
+        let mut c = interactive_explicit_cfg();
+        c.insert("required_scopes".into(), serde_json::json!(["read"]));
+        let err = OpenidConnectPlugin::from_config(&c, &PluginResources::empty())
+            .err()
+            .expect("must reject");
+        assert!(err.contains("required_scopes"), "{err}");
+    }
+
+    #[test]
+    fn test_missing_scopes() {
+        let req = vec!["read".to_string(), "write".to_string()];
+        let claims = |v: serde_json::Value| -> HashMap<String, serde_json::Value> {
+            v.as_object().unwrap().clone().into_iter().collect()
+        };
+
+        // Space-delimited `scope` string (RFC 7662 / RFC 9068).
+        assert!(missing_scopes(
+            &claims(serde_json::json!({"scope": "openid read write"})),
+            &req
+        )
+        .is_empty());
+        assert_eq!(
+            missing_scopes(&claims(serde_json::json!({"scope": "openid read"})), &req),
+            vec!["write"]
+        );
+        // Array form.
+        assert!(missing_scopes(
+            &claims(serde_json::json!({"scope": ["read", "write"]})),
+            &req
+        )
+        .is_empty());
+        // `scp` fallback (Azure AD string, Okta array).
+        assert!(missing_scopes(&claims(serde_json::json!({"scp": "read write"})), &req).is_empty());
+        assert!(
+            missing_scopes(&claims(serde_json::json!({"scp": ["read", "write"]})), &req).is_empty()
+        );
+        // `scope` wins over `scp` when both are present.
+        assert_eq!(
+            missing_scopes(
+                &claims(serde_json::json!({"scope": "read", "scp": "read write"})),
+                &req
+            ),
+            vec!["write"]
+        );
+        // No scope claim at all: everything is missing.
+        assert_eq!(
+            missing_scopes(&claims(serde_json::json!({"sub": "u"})), &req),
+            vec!["read", "write"]
+        );
+        // Matching is exact and case-sensitive (RFC 6749 §3.3).
+        assert_eq!(
+            missing_scopes(
+                &claims(serde_json::json!({"scope": "READ readwrite write"})),
+                &req
+            ),
+            vec!["read"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_required_scopes_insufficient_is_403_on_denied() {
+        let port = spawn_json_server(
+            "200 OK",
+            r#"{"active": true, "sub": "u1", "scope": "openid read"}"#,
+        )
+        .await;
+        let c = introspection_cfg(
+            port,
+            &[("required_scopes", serde_json::json!(["read", "write"]))],
+        );
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+
+        let out = plugin
+            .execute(with_bearer(req_ctx("/", HashMap::new()), "opaque-token"))
+            .await
+            .unwrap();
+        assert_eq!(out.port, Some("denied"));
+        let ctx = out.context;
+        assert_eq!(ctx.response.status_code, 403);
+        assert_eq!(
+            ctx.response.headers.get("www-authenticate").unwrap()[0],
+            r#"Bearer error="insufficient_scope", scope="read write""#
+        );
+        let body: serde_json::Value = serde_json::from_slice(&ctx.response.body).unwrap();
+        assert_eq!(body["error"], "forbidden");
+        assert!(body["message"].as_str().unwrap().contains("write"));
+        // Identity is not attached for a refused request.
+        assert!(!ctx.message.contains_key("jwt_claims"));
+        assert!(!ctx.request.headers.contains_key("x-userinfo"));
+    }
+
+    #[tokio::test]
+    async fn test_required_scopes_satisfied_passes() {
+        let port = spawn_json_server(
+            "200 OK",
+            r#"{"active": true, "sub": "u1", "scope": "openid read write"}"#,
+        )
+        .await;
+        let c = introspection_cfg(
+            port,
+            &[("required_scopes", serde_json::json!(["read", "write"]))],
+        );
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+
+        let out = plugin
+            .execute(with_bearer(req_ctx("/", HashMap::new()), "opaque-token"))
+            .await
+            .unwrap();
+        assert_eq!(out.port, None);
+        assert_eq!(out.context.message["user_id"], "u1");
     }
 
     /// An introspection response that reports the token inactive is a
@@ -3486,5 +3842,256 @@ CQTyrvDSz5J6MQhLtbNHnQ==\n\
         assert!(still_oversize);
         assert!(fitted.refresh_token.is_none());
         assert!(sealed_len(&sealer, &payload) > COOKIE_VALUE_LIMIT);
+    }
+
+    // ---- issuer fallback, spoofed identity headers, optional PKCE ---------
+
+    /// A JWKS document for the test key, served by a one-shot mock server.
+    fn jwks_body() -> &'static str {
+        Box::leak(
+            serde_json::json!({ "keys": [{
+                "kty": "RSA", "kid": "k1", "alg": "RS256", "n": JWK_N, "e": JWK_E
+            }]})
+            .to_string()
+            .into_boxed_str(),
+        )
+    }
+
+    fn discovery_body(issuer: &str) -> &'static str {
+        Box::leak(
+            serde_json::json!({ "issuer": issuer })
+                .to_string()
+                .into_boxed_str(),
+        )
+    }
+
+    fn token_from(iss: &str) -> String {
+        sign(
+            serde_json::json!({ "sub": "u1", "iss": iss, "exp": 9999999999u64 }),
+            "k1",
+        )
+    }
+
+    /// JWKS from `jwks_port`, discovery (used only for the issuer) from
+    /// `discovery_url`.
+    fn jwks_cfg(
+        jwks_port: u16,
+        discovery_url: Option<&str>,
+        extra: &[(&str, serde_json::Value)],
+    ) -> HashMap<String, serde_json::Value> {
+        let mut c = cfg(&[
+            (
+                "jwks_uri",
+                serde_json::json!(format!("http://127.0.0.1:{jwks_port}/jwks")),
+            ),
+            ("timeout", serde_json::json!(1)),
+        ]);
+        if let Some(d) = discovery_url {
+            c.insert("discovery".into(), serde_json::json!(d));
+        }
+        for (k, v) in extra {
+            c.insert(k.to_string(), v.clone());
+        }
+        c
+    }
+
+    #[tokio::test]
+    async fn test_issuer_defaults_to_discovery_issuer() {
+        // Matching issuer: accepted.
+        let jwks = spawn_json_server("200 OK", jwks_body()).await;
+        let disc = spawn_json_server("200 OK", discovery_body("https://idp.example/")).await;
+        let c = jwks_cfg(
+            jwks,
+            Some(&format!("http://127.0.0.1:{disc}/.well-known")),
+            &[],
+        );
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+        let out = plugin
+            .execute(with_bearer(
+                req_ctx("/", HashMap::new()),
+                &token_from("https://idp.example/"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out.port, None, "matching issuer must pass");
+
+        // Token signed by the same keys but carrying another issuer (e.g.
+        // another tenant of a multi-tenant IdP): refused.
+        let jwks = spawn_json_server("200 OK", jwks_body()).await;
+        let disc = spawn_json_server("200 OK", discovery_body("https://idp.example/")).await;
+        let c = jwks_cfg(
+            jwks,
+            Some(&format!("http://127.0.0.1:{disc}/.well-known")),
+            &[],
+        );
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+        let out = plugin
+            .execute(with_bearer(
+                req_ctx("/", HashMap::new()),
+                &token_from("https://other-tenant.example/"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out.port, Some("denied"));
+        assert_eq!(out.context.response.status_code, 401);
+    }
+
+    /// Explicit `valid_issuers` wins and the discovery document is never
+    /// fetched for the issuer (its URL points at a closed port).
+    #[tokio::test]
+    async fn test_explicit_valid_issuers_override_discovery() {
+        let jwks = spawn_json_server("200 OK", jwks_body()).await;
+        let c = jwks_cfg(
+            jwks,
+            Some("http://127.0.0.1:1/.well-known"),
+            &[(
+                "claim_validator",
+                serde_json::json!({ "issuer": { "valid_issuers": ["https://a/", "https://b/"] } }),
+            )],
+        );
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+        let out = plugin
+            .execute(with_bearer(
+                req_ctx("/", HashMap::new()),
+                &token_from("https://b/"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out.port, None);
+    }
+
+    /// No discovery and no `valid_issuers`: nothing to compare against, so the
+    /// issuer is not checked (unchanged behaviour).
+    #[tokio::test]
+    async fn test_no_discovery_no_valid_issuers_skips_issuer_check() {
+        let jwks = spawn_json_server("200 OK", jwks_body()).await;
+        let plugin =
+            OpenidConnectPlugin::from_config(&jwks_cfg(jwks, None, &[]), &PluginResources::empty())
+                .unwrap();
+        let out = plugin
+            .execute(with_bearer(
+                req_ctx("/", HashMap::new()),
+                &token_from("https://any/"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out.port, None);
+    }
+
+    /// The discovery document cannot be read: fail closed on the error port
+    /// (502), never skip the issuer check.
+    #[tokio::test]
+    async fn test_discovery_issuer_unreachable_fails_closed() {
+        let jwks = spawn_json_server("200 OK", jwks_body()).await;
+        let c = jwks_cfg(jwks, Some("http://127.0.0.1:1/.well-known"), &[]);
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+        let err = plugin
+            .execute(with_bearer(
+                req_ctx("/", HashMap::new()),
+                &token_from("https://any/"),
+            ))
+            .await
+            .unwrap_err();
+        assert_provider_error(&err, "OIDC_PROVIDER_ERROR");
+    }
+
+    /// Client-supplied identity headers never reach the upstream: the
+    /// validated token is forwarded in `Authorization` here, so a spoofed
+    /// `X-Access-Token` would otherwise pass through untouched.
+    #[tokio::test]
+    async fn test_client_identity_headers_are_stripped() {
+        let jwks = spawn_json_server("200 OK", jwks_body()).await;
+        let c = jwks_cfg(
+            jwks,
+            None,
+            &[(
+                "access_token_in_authorization_header",
+                serde_json::json!(true),
+            )],
+        );
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+        let token = token_from("https://idp/");
+        let mut ctx = with_bearer(req_ctx("/", HashMap::new()), &token);
+        for h in [
+            "x-access-token",
+            "x-id-token",
+            "x-refresh-token",
+            "x-userinfo",
+        ] {
+            ctx.request.headers.insert(h.into(), vec!["spoofed".into()]);
+        }
+        let out = plugin.execute(ctx).await.unwrap();
+        assert_eq!(out.port, None);
+        let h = &out.context.request.headers;
+        assert!(!h.contains_key("x-access-token"));
+        assert!(!h.contains_key("x-id-token"));
+        assert!(!h.contains_key("x-refresh-token"));
+        assert_ne!(h["x-userinfo"][0], "spoofed");
+        assert_eq!(h["authorization"][0], format!("Bearer {token}"));
+    }
+
+    /// Stripping also happens on a refused request, and in interactive mode.
+    #[tokio::test]
+    async fn test_client_identity_headers_stripped_when_denied_and_interactive() {
+        let c = cfg(&[("jwks_uri", serde_json::json!("https://idp/jwks"))]);
+        let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+        let mut ctx = req_ctx("/", HashMap::new());
+        ctx.request
+            .headers
+            .insert("x-access-token".into(), vec!["spoofed".into()]);
+        let out = plugin.execute(ctx).await.unwrap();
+        assert_eq!(out.port, Some("denied"));
+        assert!(!out.context.request.headers.contains_key("x-access-token"));
+
+        let plugin = OpenidConnectPlugin::from_config(
+            &interactive_explicit_cfg(),
+            &PluginResources::empty(),
+        )
+        .unwrap();
+        let mut ctx = req_ctx("/dashboard", HashMap::new());
+        ctx.request
+            .headers
+            .insert("x-id-token".into(), vec!["spoofed".into()]);
+        let out = plugin.execute(ctx).await.unwrap();
+        assert!(!out.context.request.headers.contains_key("x-id-token"));
+    }
+
+    #[tokio::test]
+    async fn test_use_pkce_toggles_code_challenge() {
+        let location = |c: HashMap<String, serde_json::Value>| async move {
+            let plugin = OpenidConnectPlugin::from_config(&c, &PluginResources::empty()).unwrap();
+            let out = plugin
+                .execute(req_ctx("/dashboard", HashMap::new()))
+                .await
+                .unwrap();
+            assert_eq!(out.port, Some("redirect"));
+            out.context.response.headers["location"][0].clone()
+        };
+
+        // Default: PKCE on.
+        let on = location(interactive_explicit_cfg()).await;
+        assert!(
+            on.contains("&code_challenge=") && on.contains("code_challenge_method=S256"),
+            "{on}"
+        );
+
+        let mut c = interactive_explicit_cfg();
+        c.insert("use_pkce".into(), serde_json::json!(false));
+        let off = location(c).await;
+        assert!(!off.contains("code_challenge"), "{off}");
+        assert!(off.contains("&state=") && off.contains("&nonce="), "{off}");
+    }
+
+    #[test]
+    fn test_code_exchange_body_verifier_is_optional() {
+        let with = code_exchange_body("c0de", "https://app/cb", Some("vrf"), "app");
+        assert!(with.contains("&code_verifier=vrf"), "{with}");
+        let without = code_exchange_body("c0de", "https://app/cb", None, "app");
+        assert!(!without.contains("code_verifier"), "{without}");
+        assert!(
+            without.starts_with("grant_type=authorization_code&code=c0de&"),
+            "{without}"
+        );
+        assert!(without.ends_with("&client_id=app"), "{without}");
     }
 }

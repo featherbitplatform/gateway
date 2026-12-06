@@ -26,10 +26,11 @@ In bearer mode a token is validated by **one** of two strategies:
 | `client_id` | string | — | OAuth client id (introspection auth, audience matching, and the interactive flow). |
 | `client_secret` | string | — | OAuth client secret. Required for introspection and interactive mode. |
 | `token_signing_alg_values_expected` | string or array | `RS256, RS384, RS512, ES256, ES384` | Permitted signature algorithms. A token signed with any other algorithm is rejected. The set is automatically narrowed to those matching the JWKS key's family before verification, so the mixed RSA/EC default works with whichever key type the IdP publishes — no need to pin it per deployment. |
-| `claim_validator.issuer.valid_issuers` | array | — | Accepted `iss` values. When empty, the issuer is not validated. |
+| `claim_validator.issuer.valid_issuers` | array | discovery `issuer` | Accepted `iss` values. When unset, the token's `iss` must equal the `issuer` in the `discovery` document. With no `discovery` either, the issuer is not checked. See [Issuer check](#issuer-check). |
 | `claim_validator.audience.claim` | string | `aud` | Claim name to read the audience from. |
 | `claim_validator.audience.required` | boolean | `false` | Reject the token when the audience claim is absent. |
 | `claim_validator.audience.match_with_client_id` | boolean | `false` | Require the audience to equal (or, for an array, contain) `client_id`. |
+| `required_scopes` | array of strings | — | Scopes the bearer token must carry, **all** of them. Read from the token's `scope` claim (a space-delimited string or an array), falling back to `scp` when `scope` is absent. Matching is exact and case-sensitive. A token missing any of them is refused with `403` (see [Behavior](#behavior)). A single space-delimited string is accepted too. Bearer mode only: rejected at load with `bearer_only: false`. |
 | `set_userinfo_header` | boolean | `true` | Base64-encode the validated claims into the `X-Userinfo` request header for the upstream. |
 | `set_access_token_header` | boolean | `true` | Forward the validated access token to the upstream. |
 | `access_token_in_authorization_header` | boolean | `false` | When forwarding, keep the token in `Authorization: Bearer …` instead of `X-Access-Token`. |
@@ -45,6 +46,7 @@ Interactive-mode keys (used only when `bearer_only: false`):
 | `redirect_uri` | string | — (**required**) | The callback URL the IdP redirects to after login. Its path must be covered by the node's route match rule. |
 | `authorization_endpoint` / `token_endpoint` | string | from `discovery` | Explicit endpoints; needed only when `discovery` is not set. |
 | `scope` | string | `openid` | OAuth scopes requested. |
+| `use_pkce` | boolean | `true` | Send a PKCE S256 `code_challenge` and the matching `code_verifier`. Set `false` only for an identity provider that rejects PKCE parameters. APISIX defaults this to `false`; we keep it on. |
 | `session.cookie.name` (or `session_cookie_name`) | string | `oidc_session` | Session cookie name (the transient flow cookie is `<name>_flow`). |
 | `session.cookie.path` (or `session_cookie_path`) | string | `/` | `Path` attribute of the session and flow cookies. Scope it to the app's subpath (e.g. `/app_a`) so two nodes on different subpaths keep independent sessions. **Must cover the `redirect_uri` path**, or login loops (rejected at load). |
 | `session.idling_timeout` (or `session_idling_timeout`) | integer (seconds) | `900` | Session ends after this much inactivity. `0` disables. See [Session lifetime](#session-lifetime). |
@@ -101,13 +103,43 @@ On success the context passes through the **success** port with the claims expos
 - `X-Userinfo` request header = base64-encoded claims JSON (when `set_userinfo_header`)
 - `X-Access-Token` (or `Authorization`) forwarded to the upstream (when `set_access_token_header`)
 
-Any client-supplied `X-Userinfo` header is stripped before validation so it cannot bleed through to the upstream.
+Any client-supplied `X-Userinfo`, `X-Access-Token`, `X-ID-Token` or `X-Refresh-Token` header is stripped before validation, in both modes and whatever the outcome, so a spoofed identity header never reaches the upstream. This matters most when the node does not overwrite the header itself: with `set_access_token_header: false`, or with the token forwarded in `Authorization` (`access_token_in_authorization_header: true`), a client-sent `X-Access-Token` used to pass through untouched.
+
+### Issuer check
+
+The token's `iss` claim is checked against `claim_validator.issuer.valid_issuers` when set. When it is not set and `discovery` is configured, the token must carry the discovery document's `issuer`, as in APISIX. The check applies to bearer tokens on both validation paths and to the interactive `id_token`.
+
+If the discovery document cannot be fetched or has no `issuer`, the request fails on the **error** port with a `502` (`OIDC_PROVIDER_ERROR`) rather than skipping the check. APISIX logs a warning and skips it.
+
+:::caution[Breaking change]
+Before v0.19, the issuer was only checked when `valid_issuers` was set. A node with `discovery` and no `valid_issuers` now rejects tokens whose `iss` differs from the discovery `issuer`. Two common cases need `valid_issuers` set explicitly:
+
+- **Azure AD v1 access tokens** carry `https://sts.windows.net/<tenant>/` while the v2.0 discovery document advertises `https://login.microsoftonline.com/<tenant>/v2.0`.
+- **Multi-tenant discovery** (`/common/`, `/organizations/`) advertises a templated issuer such as `https://login.microsoftonline.com/{tenantid}/v2.0`, which no token matches. List the tenants you accept.
+:::
 
 On a missing token, or the token being deliberately invalid (bad signature, expired, unknown `kid`, wrong issuer/audience, an introspection response saying `active: false`), the plugin rejects and exits through the **`denied`** port:
 
 - `context.response.status_code` = `401`
 - `WWW-Authenticate: Bearer error="invalid_token"`
 - Body: `{"error": "unauthorized", "message": "<reason>"}` with `content-type: application/json`
+
+A token that is valid but lacks one or more `required_scopes` is authenticated but not authorized, so it gets a `403` instead of a `401`, still on the **`denied`** port, and no identity is attached:
+
+- `context.response.status_code` = `403`
+- `WWW-Authenticate: Bearer error="insufficient_scope", scope="<every required scope>"` ([RFC 6750 §3.1](https://www.rfc-editor.org/rfc/rfc6750#section-3.1))
+- Body: `{"error": "forbidden", "message": "token is missing required scope(s): <missing>"}` with `content-type: application/json`
+
+```yaml
+- id: auth
+  type: openid-connect
+  config:
+    discovery: https://idp.example.com/.well-known/openid-configuration
+    client_id: orders-api
+    required_scopes: [orders:read, orders:write]
+```
+
+The check runs on both validation paths, JWKS and introspection. Unlike APISIX, which ignores `required_scopes` outside bearer mode, a node with `bearer_only: false` and `required_scopes` set fails to load, because an `id_token` carries no scopes and the setting would silently do nothing.
 
 The missing-token reason names the mode — `No bearer token found in request (bearer_only is true; set bearer_only: false for interactive login)` — so a node that was *meant* to run the interactive flow but is still compiled in bearer mode (for example because the save that flipped `bearer_only` was rejected and the last-good config kept running) is recognizable from the response body alone.
 
@@ -131,8 +163,8 @@ With `bearer_only: false` the plugin runs the browser-facing **Authorization Cod
 The node handles three cases per request:
 
 1. **Valid session cookie** → the sealed claims are attached to `context.message` (`jwt_claims`, `user_id`) and the request continues out the **success** port to the upstream.
-2. **Callback** (request path = `redirect_uri` path, carrying `code` + `state`) → the plugin verifies `state` against the flow cookie (CSRF), exchanges the code at the token endpoint (with the PKCE `code_verifier`), validates the `id_token` against the JWKS and checks its `nonce`, seals a session cookie, and `302`-redirects to the originally requested URL.
-3. **No session** → generates `state`/`nonce`/PKCE, sets a short-lived flow cookie, and `302`-redirects to the IdP authorization endpoint.
+2. **Callback** (request path = `redirect_uri` path, carrying `code` + `state`) → the plugin verifies `state` against the flow cookie (CSRF), exchanges the code at the token endpoint (with the PKCE `code_verifier`, unless `use_pkce: false`), validates the `id_token` against the JWKS and checks its `nonce`, seals a session cookie, and `302`-redirects to the originally requested URL.
+3. **No session** → generates `state`/`nonce` (and PKCE unless `use_pkce: false`), sets a short-lived flow cookie, and `302`-redirects to the IdP authorization endpoint.
 
 #### Session lifetime
 
@@ -222,7 +254,7 @@ In the default `session.storage: cookie` mode, sessions live entirely in the enc
 
 ## Ports
 
-`openid-connect` declares four output ports: `success`, `denied` (a deliberate `401` rejection is prepared — missing/invalid bearer token, or in interactive mode a CSRF/nonce/session-flow failure), `redirect` (a `302` browser move is prepared — login, callback, or logout; interactive mode only, but the port is always declared), and `error` (a genuine provider failure — discovery, JWKS, or introspection/token-endpoint callout trouble: `502`, error code `OIDC_PROVIDER_ERROR` — or, in `session.storage: redis` mode, a session-store failure: `503`, error code `SESSION_STORE_ERROR`). `denied` and `redirect` are both mandatory ports, same as `success`: the policy compiler rejects any policy that leaves either unwired, **even in bearer-only mode where `redirect` is never actually taken**. Wire both straight to `client`:
+`openid-connect` declares four output ports: `success`, `denied` (a deliberate rejection is prepared — `401` for a missing/invalid bearer token, `403` for a valid token lacking `required_scopes`, or in interactive mode a CSRF/nonce/session-flow failure), `redirect` (a `302` browser move is prepared — login, callback, or logout; interactive mode only, but the port is always declared), and `error` (a genuine provider failure — discovery, JWKS, or introspection/token-endpoint callout trouble: `502`, error code `OIDC_PROVIDER_ERROR` — or, in `session.storage: redis` mode, a session-store failure: `503`, error code `SESSION_STORE_ERROR`). `denied` and `redirect` are both mandatory ports, same as `success`: the policy compiler rejects any policy that leaves either unwired, **even in bearer-only mode where `redirect` is never actually taken**. Wire both straight to `client`:
 
 ```yaml
 edges:
