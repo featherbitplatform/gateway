@@ -111,6 +111,10 @@ impl ServerHandler for McpServer {
             .collect();
         // SEP-2549 cache hints are REQUIRED on list results for peers on
         // protocol 2026-07-28+ (Claude Code rejects the list without them).
+        // rmcp (3.12+) drops them from what a peer on an older version is
+        // sent, and fills these same values in for a newer peer when a
+        // handler leaves them out, so the tests cannot tell them apart from
+        // rmcp's defaults: set anything other than `0`/private deliberately.
         // Every list here is token-scoped (tools filtered by scope, resources
         // by config), so: private, and `0` = do not cache.
         Ok(ListToolsResult::with_all_items(tools)
@@ -426,6 +430,30 @@ mod tests {
         .expect("initialize")
     }
 
+    /// A client on protocol version 2026-07-28, which starts with `server/discover`
+    /// and no `initialize`. The cache hints on list results exist only from that
+    /// version on: rmcp drops them from what a peer on an older version is sent.
+    async fn modern_client(
+        url: &str,
+        token: &str,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
+        use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
+        let cfg = StreamableHttpClientTransportConfig::with_uri(url.to_string()).auth_header(token);
+        let transport = StreamableHttpClientTransport::from_config(cfg);
+        ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("test", "0"),
+        )
+        .serve_with_lifecycle(
+            transport,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .expect("discover")
+    }
+
     fn text_of(r: &CallToolResult) -> serde_json::Value {
         let s = r
             .content
@@ -576,7 +604,12 @@ mod tests {
     #[tokio::test]
     async fn resources_and_prompts() {
         let (url, _) = serve(true, true).await;
-        let c = client(&url, READ).await;
+        // A peer on an older protocol version is sent no cache hints.
+        let legacy = client(&url, READ).await;
+        let tl = legacy.list_tools(None).await.unwrap();
+        assert_eq!((tl.ttl_ms, tl.cache_scope), (None, None));
+        legacy.cancel().await.unwrap();
+        let c = modern_client(&url, READ).await;
         // 2026-07-28 peers (Claude Code) require SEP-2549 cache hints on every list.
         let tl = c.list_tools(None).await.unwrap();
         assert_eq!(
