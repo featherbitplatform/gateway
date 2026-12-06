@@ -6,7 +6,7 @@
 
 A lightweight, high-performance API gateway delivered as a single binary. Routes are configured as visual node graphs — each plugin is a node, wired together through success and error ports.
 
-![CI](https://github.com/featherbitplatform/gateway/actions/workflows/ci.yml/badge.svg) ![Security](https://github.com/featherbitplatform/gateway/actions/workflows/security.yml/badge.svg) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Fgateway%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/gateway/coverage/html/) ![Rust](https://img.shields.io/badge/rust-1.82+-orange) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+![CI](https://github.com/featherbitplatform/gateway/actions/workflows/ci.yml/badge.svg) ![Security](https://github.com/featherbitplatform/gateway/actions/workflows/security.yml/badge.svg) [![Rust coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Fgateway%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/gateway/coverage/html/) [![UI coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Fgateway%2Fcoverage%2Fui%2Fbadge.json)](https://featherbitplatform.github.io/gateway/coverage/ui/) ![Rust](https://img.shields.io/badge/rust-1.82+-orange) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 ## Documentation
 

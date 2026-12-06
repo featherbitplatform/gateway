@@ -38,6 +38,7 @@ Rust line coverage (build the embedded UI first; needs `llvm-tools-preview`):
 cargo install cargo-llvm-cov --locked
 rustup component add llvm-tools-preview
 bash dev/coverage.sh target/coverage   # CI publishes the report and the badge on the docs site from main
+bash dev/coverage.sh --ui target/coverage   # UI line coverage (vitest v8); writes target/coverage/ui/, no clash with the Rust report
 ```
 
 End-to-end suite (Playwright: admin API + data plane + web UI, including stores/sessions —

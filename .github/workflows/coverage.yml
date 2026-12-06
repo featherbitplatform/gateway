@@ -54,6 +54,11 @@ jobs:
         env:
           FEATHERBIT_TEST_REDIS_URL: redis://127.0.0.1:6379
 
+      # The UI job already ran `npm ci`; vitest coverage lands in
+      # coverage-out/ui/ (the Rust report stays in coverage-out/html/).
+      - name: Measure UI coverage
+        run: bash dev/coverage.sh --ui coverage-out
+
       - name: Upload coverage report
         uses: actions/upload-artifact@v4
         with:

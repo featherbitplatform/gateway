@@ -99,8 +99,13 @@ jobs:
         run: |
           if [ ! -f website/static/coverage/badge.json ]; then
             mkdir -p website/static/coverage
-            printf '{"schemaVersion":1,"label":"coverage","message":"unknown","color":"lightgrey"}' \
+            printf '{"schemaVersion":1,"label":"rust coverage","message":"unknown","color":"lightgrey"}' \
               > website/static/coverage/badge.json
+          fi
+          if [ ! -f website/static/coverage/ui/badge.json ]; then
+            mkdir -p website/static/coverage/ui
+            printf '{"schemaVersion":1,"label":"ui coverage","message":"unknown","color":"lightgrey"}' \
+              > website/static/coverage/ui/badge.json
           fi
 
       - name: Build site
