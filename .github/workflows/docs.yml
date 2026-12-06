@@ -89,7 +89,10 @@ jobs:
       # The coverage report and the badge the README badge reads, served from
       # the site (website/static/coverage is gitignored).
       - name: Download coverage report
-        uses: actions/download-artifact@v4
+        # Pinned to the exact version (same as docker.yml): the vulnerability
+        # scan reads the floating v4 tag as 4.0.0, which is in the vulnerable
+        # range (GHSA-cxww-7g56-2vh6, fixed in 4.1.3).
+        uses: actions/download-artifact@v4.3.0
         with:
           name: coverage
           path: website/static/coverage
