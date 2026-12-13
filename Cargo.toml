@@ -1,6 +1,6 @@
 [package]
 name = "featherbit"
-version = "0.19.1"
+version = "0.19.2"
 edition = "2021"
 # Not published to crates.io; also lets cargo-deny's license check skip the
 # workspace crate (deny.toml: private = { ignore = true }).
