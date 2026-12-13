@@ -45,8 +45,9 @@ pub struct GatewayRequest {
     pub method: String,
     /// Request path without the query string.
     pub path: String,
-    /// Request authority: the `Host` header, or the HTTP/2 `:authority`
-    /// pseudo-header when no `Host` is present (empty string when neither is).
+    /// Request authority: the URI authority (HTTP/2 `:authority`, absolute-form
+    /// target) when present, else the `Host` header, as
+    /// [`crate::routing::request_host`] gives it (empty when neither is).
     pub host: String,
     /// URI scheme, defaulting to `http` when the URI carries none.
     pub scheme: String,
@@ -197,20 +198,11 @@ impl GatewayRequest {
             }
         }
 
-        // HTTP/1.x carries the authority in the `Host` header. HTTP/2 carries
-        // it in the `:authority` pseudo-header instead — which hyper exposes on
-        // the URI, not as a header — and browsers send no `Host` at all over
-        // h2. Falling back to the URI authority keeps `request.host` populated
-        // on both, so `match.host` route rules, `$host` and the
-        // `http_to_https` redirect target behave the same either way.
-        let host = req
-            .headers
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .filter(|h| !h.is_empty())
-            .map(|h| h.to_string())
-            .or_else(|| req.uri.authority().map(|a| a.as_str().to_string()))
-            .unwrap_or_default();
+        // The host rule lives in `crate::routing::request_host`: the URI
+        // authority (HTTP/2 `:authority`, absolute-form target) wins, else the
+        // `Host` header, so `request.host` and route matching agree on both
+        // protocols.
+        let host = crate::routing::request_host(&req.uri, &req.headers);
 
         let scheme = req.uri.scheme_str().unwrap_or("http").to_string();
 

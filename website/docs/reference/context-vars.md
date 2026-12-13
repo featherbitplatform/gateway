@@ -41,7 +41,7 @@ Fixed names, each resolving to at most one value.
 | `$request_uri` | Path plus `?query` when query params exist |
 | `$method` | HTTP method (alias: `$request_method`) |
 | `$request_method` | HTTP method (alias of `$method`) |
-| `$host` | Request `Host` |
+| `$host` | Request host (`:authority` over HTTP/2, else the `Host` header) |
 | `$scheme` | `http` or `https` |
 | `$protocol` | HTTP protocol version (`http1`, `http2`, ...) |
 | `$remote_addr` | Client IP without port |

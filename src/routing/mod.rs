@@ -4,6 +4,30 @@
 
 use crate::config::MatchRule;
 
+/// The host a request is for, port included when the client sent one: the
+/// authority of the request target when it has one (HTTP/2 `:authority`,
+/// which hyper exposes on the URI, and an absolute-form HTTP/1.1 target),
+/// else the `Host` header. The authority wins when both are present
+/// (RFC 9112 3.2.2, RFC 9113 8.3.1). Userinfo is never part of it. Empty
+/// when the request names no host.
+pub fn request_host(uri: &http::Uri, headers: &http::HeaderMap) -> String {
+    if let Some(authority) = uri.authority() {
+        let host = authority.host();
+        if !host.is_empty() {
+            return match authority.port_u16() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            };
+        }
+    }
+    headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 /// Matches an incoming request against a route's match rule.
 ///
 /// All criteria present in the rule must match (logical AND); absent
@@ -13,10 +37,11 @@ use crate::config::MatchRule;
 /// - **methods** — case-insensitive; an empty list matches any method;
 /// - **headers** — every required key must be present with an exactly equal
 ///   value (header names compared case-insensitively, values exactly);
-/// - **host** / **hosts** — the request `Host` (port stripped) must match
-///   any configured pattern: exact hostname (case-insensitive) or a
-///   single-label wildcard such as `*.example.com` (see `host_pattern_matches`).
-///   No `host` and no `hosts` matches every host.
+/// - **host** / **hosts** — the request's host as [`request_host`] gives it
+///   (port stripped) must match any configured pattern: exact hostname
+///   (case-insensitive) or a single-label wildcard such as `*.example.com`
+///   (see `host_pattern_matches`). No `host` and no `hosts` matches every
+///   host.
 pub fn matches_route(
     rule: &MatchRule,
     path: &str,
@@ -186,6 +211,7 @@ fn match_path(pattern: &str, path: &str) -> bool {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::str::FromStr;
 
     fn rule(path: Option<&str>, methods: &[&str]) -> MatchRule {
         MatchRule {
@@ -370,5 +396,73 @@ mod tests {
         assert!(err.contains("'*'"), "{err}");
         r.hosts.pop();
         assert!(validate_match_rule(&r).is_ok());
+    }
+
+    #[test]
+    fn request_host_reads_the_host_header_when_the_target_has_no_authority() {
+        let uri = http::Uri::from_str("/a").unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_str("example.com:8080").unwrap(),
+        );
+
+        assert_eq!(
+            request_host(&uri, &headers),
+            "example.com:8080",
+            "a target without an authority must fall back to the Host header, port included"
+        );
+    }
+
+    #[test]
+    fn request_host_reads_the_uri_authority_without_a_host_header() {
+        let uri = http::Uri::from_str("https://example.com/a").unwrap();
+        let headers = http::HeaderMap::new();
+
+        assert_eq!(
+            request_host(&uri, &headers),
+            "example.com",
+            "an h2 :authority on the request URI must be read when no Host header is present"
+        );
+    }
+
+    #[test]
+    fn request_host_prefers_the_authority_over_the_host_header() {
+        let uri = http::Uri::from_str("http://a.example/").unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_str("b.example").unwrap(),
+        );
+
+        assert_eq!(
+            request_host(&uri, &headers),
+            "a.example",
+            "the URI authority wins over the Host header when both are present"
+        );
+    }
+
+    #[test]
+    fn request_host_drops_userinfo_and_keeps_the_port() {
+        let uri = http::Uri::from_str("http://user:pw@example.com:8443/").unwrap();
+        let headers = http::HeaderMap::new();
+
+        assert_eq!(
+            request_host(&uri, &headers),
+            "example.com:8443",
+            "userinfo is never part of the host; the port is kept as the client sent it"
+        );
+    }
+
+    #[test]
+    fn request_host_is_empty_without_either() {
+        let uri = http::Uri::from_str("/a").unwrap();
+        let headers = http::HeaderMap::new();
+
+        assert_eq!(
+            request_host(&uri, &headers),
+            "",
+            "a request that names no host at all must give the empty string"
+        );
     }
 }

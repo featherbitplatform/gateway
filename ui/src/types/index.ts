@@ -39,8 +39,10 @@ export interface MatchRule {
    */
   host?: string;
   /**
-   * Host patterns the request `Host` (port ignored) must match one of:
-   * an exact hostname or a one-label wildcard such as `*.example.com`.
+   * Host patterns the request host (port ignored) must match one of: the
+   * HTTP/2 `:authority` pseudo-header or the host of an absolute-form
+   * request target when the request has one, otherwise the `Host` header.
+   * An exact hostname or a one-label wildcard such as `*.example.com`.
    */
   hosts?: string[];
 }

@@ -361,7 +361,7 @@ Notes and limits:
 Clients on an HTTP/2 connection can open WebSockets via the **extended CONNECT** mechanism (RFC 8441) — no configuration needed. The gateway advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`, accepts a `CONNECT` request carrying `:protocol = websocket`, and bridges it to the (HTTP/1.1) upstream. This works over both `wss://` (h2 negotiated by ALPN over TLS) and cleartext h2c.
 
 - The **upstream leg stays HTTP/1.1** — the gateway synthesizes the `Sec-WebSocket-Key`/`-Version` the h2 client doesn't send. Upstream-side RFC 8441 (h2 WebSocket to the backend) is not implemented.
-- An h2 WebSocket request arrives with method `CONNECT` (not `GET`), so a route `match` that constrains `methods` to `GET` will not match it; match on **path** instead. The authority is carried in `:authority` rather than a `Host` header, so host-based route matching may not apply.
+- An h2 WebSocket request arrives with method `CONNECT` (not `GET`), so a route `match` that constrains `methods` to `GET` will not match it; match on **path** instead. Host-based route matching still applies: the gateway reads the host from the `:authority` pseudo-header.
 
 Verify with [`websocat`](https://github.com/vi/websocat):
 
