@@ -29,8 +29,8 @@ A match rule can constrain the request on four criteria: path, method, headers, 
 | `path` | Exact match, trailing `/*` prefix wildcard, or `*` segment wildcards (see below); `None` matches any path |
 | `methods` | List of allowed HTTP methods, compared case-insensitively; an empty list matches any method |
 | `headers` | Map of required header name → value pairs; every key must be present with an exactly equal value (names compared case-insensitively, values exactly) |
-| `hosts` | List of `Host` patterns the request must match one of — an exact hostname or a one-label wildcard such as `*.example.com` (see [Virtual hosts](#virtual-hosts)); empty matches any host |
-| `host` | Single `Host` pattern, same syntax; kept for existing configs and merged with `hosts` |
+| `hosts` | List of request host patterns the request must match one of — an exact hostname or a one-label wildcard such as `*.example.com` (see [Virtual hosts](#virtual-hosts)); empty matches any host |
+| `host` | Single request host pattern, same syntax; kept for existing configs and merged with `hosts` |
 
 ```yaml
 match:
@@ -43,7 +43,7 @@ match:
 
 ## Virtual hosts
 
-`hosts` turns a route into a virtual-host route: it only triggers when the request's `Host` header matches one of its patterns. A route with neither `hosts` nor `host` matches every host, so the same path can be served differently per hostname by declaring one route per host and relying on first-match-wins order.
+`hosts` turns a route into a virtual-host route: it only triggers when the request's host matches one of its patterns. The host is the request's authority: the HTTP/2 `:authority` pseudo-header or the host of an absolute-form request target when the request has one, otherwise the `Host` header; the authority wins when both are present. If a proxy in front of the gateway routes on the `Host` header, make sure it normalises or rejects requests whose target authority differs from `Host`. A route with neither `hosts` nor `host` matches every host, so the same path can be served differently per hostname by declaring one route per host and relying on first-match-wins order.
 
 - The request's **port is ignored**: `api.example.com` matches `Host: api.example.com:8443`. Patterns must not carry a port — the route table build rejects one.
 - Comparison is **ASCII case-insensitive**.

@@ -29,7 +29,7 @@ escape syntax needed (see [Pass-through](#pass-through--warnings) below for why)
 |---|---|
 | `request.method` | HTTP method |
 | `request.path` | Request path (no query string) |
-| `request.host` | Request `Host` |
+| `request.host` | Request host (`:authority` over HTTP/2, else the `Host` header) |
 | `request.scheme` | `http` or `https` |
 | `request.body` | Request body (lossy UTF-8) |
 | `request.headers.<name>` | First value of a request header (case-insensitive; write the name with dashes, e.g. `request.headers.x-user-id`) |

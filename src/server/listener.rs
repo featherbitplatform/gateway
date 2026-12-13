@@ -212,11 +212,7 @@ async fn handle_request(
 
     let path = parts.uri.path();
     let method = parts.method.as_str();
-    let host = parts
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let host = crate::routing::request_host(&parts.uri, &parts.headers);
 
     let headers: Vec<(String, String)> = parts
         .headers
@@ -228,7 +224,7 @@ async fn handle_request(
     let routes = state.routes.read().await;
     let matched = routes
         .iter()
-        .find(|(route, _)| matches_route(&route.match_rule, path, method, &headers, host));
+        .find(|(route, _)| matches_route(&route.match_rule, path, method, &headers, &host));
 
     let (route_name, policy_name, graph) = match matched {
         Some((route, graph)) => (route.name.clone(), route.policy.clone(), graph.clone()),
@@ -298,9 +294,8 @@ async fn handle_request(
         // Signal the `upstream` node to resolve a target and emit a 101 instead
         // of doing a buffered round-trip. Note for h2 WebSockets (RFC 8441):
         // the method is `CONNECT` (a route `match` constraining method to GET
-        // won't match), and the authority is in `:authority` rather than a
-        // `Host` header, so host-based route matching may see an empty host.
-        // Path-based matching is unaffected.
+        // won't match). The host travels in `:authority` rather than a `Host`
+        // header; host-based route matching reads it from there.
         ctx.request.protocol = Protocol::WebSocket;
     }
     // Stamp the request start (unix millis) so logger nodes can report latency
@@ -1916,6 +1911,126 @@ policies:
             find_subslice(body, payload).is_some(),
             "expected the upstream's payload bytes intact in the body, got {:?}",
             String::from_utf8_lossy(body)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Host matching on the request authority (issue #106): HTTP/2 clients
+    // send the name in the `:authority` pseudo-header, which hyper exposes
+    // on the request URI, and usually send no `Host` header at all.
+    // ------------------------------------------------------------------
+
+    /// The route the three tests below share: a host-scoped route whose
+    /// policy answers by itself (an `echo` node), so no upstream is needed.
+    const HOST_MATCH_ROUTE_YAML: &str = r#"
+routes:
+  - name: app
+    match: { path: /hello, host: app.example.test }
+    policy: p
+policies:
+  - name: p
+    nodes:
+      - { id: listener, type: listener }
+      - { id: e, type: echo, config: { body: "hello from app" } }
+      - { id: client, type: client }
+    edges:
+      - { from: listener.out, to: e.in }
+      - { from: e.success, to: client.in }
+"#;
+
+    /// Opens a plaintext h2c (prior-knowledge) client connection to the
+    /// gateway, the same way `test_websocket_proxy_h2_extended_connect`
+    /// does, and returns the sender plus the gateway's address.
+    async fn h2c_client(
+        gw: SocketAddr,
+    ) -> hyper::client::conn::http2::SendRequest<http_body_util::Empty<Bytes>> {
+        let tcp = TcpStream::connect(gw).await.unwrap();
+        let (sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(tcp),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+    }
+
+    #[tokio::test]
+    async fn h2_request_matches_a_host_route_by_authority() {
+        use http_body_util::Empty;
+
+        let gw = start_gateway(build_state(HOST_MATCH_ROUTE_YAML), true).await;
+        let mut sender = h2c_client(gw).await;
+
+        // Absolute-form URI, no `Host` header: the name travels only as the
+        // `:authority` pseudo-header, exactly like a browser over h2.
+        let req = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(format!("http://app.example.test:{}/hello", gw.port()))
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status, 200,
+            "an h2 request must match its route by :authority"
+        );
+        assert_eq!(
+            body,
+            Bytes::from_static(b"hello from app"),
+            "the matched route's answer must reach the h2 client"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_request_for_another_host_does_not_match() {
+        use http_body_util::Empty;
+
+        let gw = start_gateway(build_state(HOST_MATCH_ROUTE_YAML), true).await;
+        let mut sender = h2c_client(gw).await;
+
+        let req = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(format!("http://other.example.test:{}/hello", gw.port()))
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            404,
+            "an h2 request for another host must not match"
+        );
+    }
+
+    #[tokio::test]
+    async fn h1_request_still_matches_by_host_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gw = start_gateway(build_state(HOST_MATCH_ROUTE_YAML), true).await;
+
+        // Raw HTTP/1.1 request: origin-form target, the name only in `Host`.
+        let mut stream = TcpStream::connect(gw).await.unwrap();
+        stream
+            .write_all(
+                b"GET /hello HTTP/1.1\r\nHost: app.example.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut acc = Vec::new();
+        stream.read_to_end(&mut acc).await.unwrap();
+        let text = String::from_utf8_lossy(&acc).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "an h1 request must still match its route by the Host header, got: {text}"
+        );
+        assert!(
+            text.contains("hello from app"),
+            "the matched route's answer must reach the h1 client, got: {text}"
         );
     }
 }

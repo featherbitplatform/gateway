@@ -52,7 +52,7 @@ pub async fn list_vars() -> Result<Value, ToolError> {
                 "namespaces": {
                     "request.method": "HTTP method",
                     "request.path": "request path, no query string",
-                    "request.host": "Host header",
+                    "request.host": "Request host: HTTP/2 :authority or absolute-form target, else the Host header",
                     "request.scheme": "http or https",
                     "request.body": "request body (lossy UTF-8)",
                     "request.headers.<name>": "first value of a request header, name with dashes (request.headers.x-user-id)",

@@ -11,7 +11,7 @@ Ships a JSON access-log entry for each request/response to a remote **syslog** s
 <PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID - - {json entry}
 ```
 
-The facility is `SYSLOG` (5) and severity is `INFO` (6), giving priority `5*8+6 = 46`. The hostname is the request `Host`, `APP-NAME` is `featherbit`, and `PROCID` is the gateway process id. Framed messages are buffered in a batch sink and flushed as one concatenated payload per flush.
+The facility is `SYSLOG` (5) and severity is `INFO` (6), giving priority `5*8+6 = 46`. The hostname is the request host, `APP-NAME` is `featherbit`, and `PROCID` is the gateway process id. Framed messages are buffered in a batch sink and flushed as one concatenated payload per flush.
 
 Delivery is **fire-and-forget**. Place this node in the response pipeline **after the `upstream` node**.
 
