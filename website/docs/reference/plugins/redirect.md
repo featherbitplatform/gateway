@@ -35,7 +35,7 @@ In **`uri` mode**, the template is interpolated, the query string is optionally 
 In **`http_to_https` mode**, the effective scheme is the first `x-forwarded-proto` request header value when present (an outer proxy's word wins), otherwise `context.request.scheme`:
 
 - If the scheme is already `https`, the context **passes through unchanged** on the **`success`** port — no redirect is set. Only attach `http_to_https` to routes served over plain HTTP.
-- Otherwise the response redirects to `https://$host$request_uri` (`$host` keeps a port carried by the `Host` header) with `301` for GET/HEAD and `308` for every other method, and exits through **`redirect`**.
+- Otherwise the response redirects to `https://$host$request_uri` (`$host` keeps a port carried by the request host) with `301` for GET/HEAD and `308` for every other method, and exits through **`redirect`**.
 
 **Limitations:** `regex_uri` (regex-substitution targets) and `encode_uri` are not implemented; `http_to_https` always targets the default HTTPS port — there is no `https_port` plugin attribute; the template has no `\$` escape for a literal dollar sign.
 

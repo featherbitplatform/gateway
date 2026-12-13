@@ -16,7 +16,7 @@ A **thin metrics node** that records one dimension the built-in metrics do not: 
 Each execution bumps `gateway_consumer_requests_total`, an `IntCounterVec` labelled:
 
 - `consumer` — `consumer.name` from `context.message` (attached by an auth node such as `key-auth` / `basic-auth`), or `anonymous` when none is attached.
-- `route` — the request `Host` (kept deliberately low-cardinality; see deviations).
+- `route` — the request host (kept deliberately low-cardinality; see deviations).
 
 Because the counter keys on the attached consumer, this node **must be placed after the auth node** that attaches it. Placed before (or with no auth), every request counts as `anonymous`.
 
@@ -61,7 +61,7 @@ All keys are optional; this node's configuration never fails to parse.
 ## Behavior notes
 
 - The core metrics are **built-in and always on**, so this node is only a thin add-on that records the per-consumer counter.
-- featherbit has no route object on the context here, so the `route` label uses the request `Host` (low-cardinality). `prefer_name` is accepted for config compatibility but is otherwise inert.
+- featherbit has no route object on the context here, so the `route` label uses the request host (low-cardinality). `prefer_name` is accepted for config compatibility but is otherwise inert.
 
 ## Errors
 
