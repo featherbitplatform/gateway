@@ -21,7 +21,7 @@ A protocol-agnostic snapshot of the inbound request, populated by the listener:
 |---|---|---|
 | `method` | string | `GET`, `POST`, ... |
 | `path` | string | Request path without the query string |
-| `host` | string | Value of the `Host` header; empty string when absent |
+| `host` | string | The request's authority (HTTP/2 `:authority` or absolute-form target), else the `Host` header; empty string when neither is present |
 | `scheme` | string | Defaults to `http` when the URI carries none |
 | `headers` | map of string → list of string | Multi-valued; headers may repeat |
 | `query_params` | map of string → list of string | Multi-valued; parameters may repeat |
